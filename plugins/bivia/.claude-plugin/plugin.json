@@ -1,0 +1,30 @@
+{
+  "name": "bivia",
+  "version": "0.5.1",
+  "description": "Bivia for Claude Code: Guard safety checks, Decide high-confidence answers, Focus tool-output trimming, and Bivia MCP.",
+  "author": {
+    "name": "Articul8"
+  },
+  "userConfig": {
+    "api_key": {
+      "type": "string",
+      "title": "Bivia API key",
+      "description": "Your Bivia API key. Claude Code keeps it in the system keychain. Env BIVIA_API_KEY wins.",
+      "sensitive": true
+    }
+  },
+  "mcpServers": {
+    "bivia": {
+      "command": "sh",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/libexec/bivia",
+        "--home",
+        "${CLAUDE_PLUGIN_DATA}",
+        "mcp"
+      ],
+      "env": {
+        "CLAUDE_PLUGIN_OPTION_API_KEY": "${user_config.api_key}"
+      }
+    }
+  }
+}

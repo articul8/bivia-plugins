@@ -1,0 +1,15 @@
+{
+  "name": "articul8",
+  "version": "0.5.1",
+  "description": "Articul8 plugins for Claude Code",
+  "owner": {
+    "name": "Articul8"
+  },
+  "plugins": [
+    {
+      "name": "bivia",
+      "source": "./plugins/bivia",
+      "description": "Bivia for Claude Code: Guard safety checks, Decide high-confidence answers, Focus tool-output trimming, and single/batch/vision Bivia tools for Claude."
+    }
+  ]
+}

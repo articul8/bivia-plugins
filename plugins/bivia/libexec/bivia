@@ -1,0 +1,203 @@
+#!/bin/sh
+# Bivia plugin launcher: execs bivia-<os>-<arch> without spawning subprocesses when OSTYPE/HOSTTYPE are set.
+# If the binary is not bundled locally (e.g. GitHub marketplace install from articul8/bivia-plugins),
+# fetches the single matching signed binary from articul8/bivia GitHub Releases, verifies its SHA256
+# against SHA256SUMS, caches it in libexec/ (or --home bin/), and execs it.
+# Fail-open (exit 0) if no binary is present, except `mcp` which exits 1 with a stderr message.
+# Windows falls back to the alternate Windows arch because Git Bash on ARM64 reports x86_64.
+
+p=$0
+case $p in
+  *\\*) p=$(printf '%s' "$p" | tr '\\' /) ;;
+esac
+case $p in
+  */*) dir=${p%/*} ;;
+  *) dir=. ;;
+esac
+
+sys=${OSTYPE-} cpu=${HOSTTYPE-}
+if [ -z "$sys" ] || [ -z "$cpu" ]; then
+  u=$(uname -sm 2>/dev/null)
+  sys=${u% *} cpu=${u##* }
+fi
+case $sys in
+  darwin* | Darwin) os=darwin ;;
+  linux* | Linux) os=linux ;;
+  msys* | cygwin* | MSYS* | MINGW* | CYGWIN*) os=windows ;;
+  *) os=unknown ;;
+esac
+case $cpu in
+  arm64 | aarch64) arch=arm64 other=amd64 ;;
+  x86_64 | amd64) arch=amd64 other=arm64 ;;
+  *) arch=unknown other=unknown ;;
+esac
+
+# Peek --home DIR (without shifting $@) so we have a fallback writable cache if libexec/ is read-only.
+data_bin=""
+if [ "${1-}" = "--home" ] && [ -n "${2-}" ]; then
+  data_bin="$2/bin"
+fi
+
+ext=""
+[ "$os" = windows ] && ext=".exe"
+
+problem="no engine binary for $os-$arch"
+if [ "$os" = windows ]; then
+  b1=$dir/bivia-windows-$arch.exe b2=$dir/bivia-windows-$other.exe
+else
+  b1=$dir/bivia-$os-$arch b2=$dir/bivia-$os-universal
+fi
+for b in "$b1" "$b2" ${data_bin:+"$data_bin/bivia-$os-$arch$ext"}; do
+  if [ -f "$b" ]; then
+    if [ -x "$b" ]; then
+      exec "$b" "$@"
+    fi
+    problem="engine binary ${b##*/} is not executable"
+  fi
+done
+
+# Auto-fetch the single matching OS/arch binary from articul8/bivia GitHub Releases (SHA256-verified).
+fetch_binary() {
+  [ "${BIVIA_NO_AUTO_DOWNLOAD-0}" = "1" ] && return 1
+  [ "$os" = unknown ] || [ "$arch" = unknown ] && return 1
+  command -v curl >/dev/null 2>&1 || return 1
+
+  # Determine writable destination: prefer libexec/ so Windows mod engineCommand() finds it directly.
+  dest_dir=""
+  if [ -w "$dir" ]; then
+    dest_dir="$dir"
+  elif [ -n "$data_bin" ]; then
+    mkdir -p "$data_bin" 2>/dev/null && [ -w "$data_bin" ] && dest_dir="$data_bin"
+  fi
+  [ -n "$dest_dir" ] || return 1
+
+  # Release assets use x86_64 (not amd64).
+  rel_arch="$arch"
+  [ "$rel_arch" = amd64 ] && rel_arch="x86_64"
+
+  # Pin to the exact release tag stamped by publish-bivia-plugins.yml when present; else latest.
+  rel_tag="${BIVIA_BINARY_TAG-}"
+  if [ -z "$rel_tag" ] && [ -f "$dir/.release-tag" ]; then
+    rel_tag=$(tr -d ' \t\r\n' < "$dir/.release-tag" 2>/dev/null || true)
+  fi
+
+  repo="${BIVIA_RELEASE_REPO:-articul8/bivia}"
+  if [ -n "${BIVIA_RELEASE_BASE_URL-}" ]; then
+    base_url="${BIVIA_RELEASE_BASE_URL%/}"
+    if [ -n "$rel_tag" ]; then
+      asset="bivia-cli-${rel_tag#v}-${os}-${rel_arch}${ext}"
+    else
+      asset="bivia-cli-latest-${os}-${rel_arch}${ext}"
+    fi
+  elif [ -n "$rel_tag" ]; then
+    base_url="https://github.com/${repo}/releases/download/${rel_tag}"
+    asset="bivia-cli-${rel_tag#v}-${os}-${rel_arch}${ext}"
+  else
+    base_url="https://github.com/${repo}/releases/latest/download"
+    asset="bivia-cli-latest-${os}-${rel_arch}${ext}"
+  fi
+
+  target="$dest_dir/bivia-${os}-${arch}${ext}"
+  lock_dir="$dest_dir/.bivia-dl.lock"
+
+  # Simple cross-platform atomic directory lock (avoids parallel hook races).
+  tries=0
+  while ! mkdir "$lock_dir" 2>/dev/null; do
+    # If another process just finished downloading, use it immediately.
+    [ -x "$target" ] && { fetched="$target"; return 0; }
+    tries=$((tries + 1))
+    [ "$tries" -ge 30 ] && return 1
+    sleep 0.5 2>/dev/null || sleep 1
+  done
+  # Re-check after acquiring lock.
+  if [ -x "$target" ]; then
+    rmdir "$lock_dir" 2>/dev/null || true
+    fetched="$target"
+    return 0
+  fi
+
+  tmp_bin="$dest_dir/.bivia-${os}-${arch}.tmp.$$"
+  tmp_sum="$dest_dir/.SHA256SUMS.tmp.$$"
+  cleanup_dl() {
+    rm -f "$tmp_bin" "$tmp_sum" 2>/dev/null || true
+    rmdir "$lock_dir" 2>/dev/null || true
+  }
+
+  timeout="${BIVIA_DOWNLOAD_TIMEOUT:-15}"
+  if ! curl -fsSL --connect-timeout 5 --max-time "$timeout" "$base_url/SHA256SUMS" -o "$tmp_sum" 2>/dev/null; then
+    cleanup_dl
+    return 1
+  fi
+  expected=$(awk -v f="$asset" '$2 == f || $2 == ("*" f) { print $1; exit }' "$tmp_sum")
+  if [ -z "$expected" ]; then
+    cleanup_dl
+    return 1
+  fi
+
+  if ! curl -fsSL --connect-timeout 5 --max-time "$timeout" "$base_url/$asset" -o "$tmp_bin" 2>/dev/null; then
+    cleanup_dl
+    return 1
+  fi
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$tmp_bin" | awk '{print $1}')
+  elif command -v shasum >/dev/null 2>&1; then
+    actual=$(shasum -a 256 "$tmp_bin" | awk '{print $1}')
+  else
+    cleanup_dl
+    return 1
+  fi
+
+  if [ "$actual" != "$expected" ]; then
+    problem="downloaded engine binary failed SHA256 verification"
+    cleanup_dl
+    return 1
+  fi
+
+  chmod +x "$tmp_bin" 2>/dev/null || true
+  if ! mv "$tmp_bin" "$target" 2>/dev/null; then
+    cleanup_dl
+    return 1
+  fi
+  rm -f "$tmp_sum" 2>/dev/null || true
+  rmdir "$lock_dir" 2>/dev/null || true
+  fetched="$target"
+  return 0
+}
+
+fetched=""
+if fetch_binary && [ -x "$fetched" ]; then
+  exec "$fetched" "$@"
+fi
+
+# Fail open. The first word after the global flags decides the output.
+while [ $# -gt 0 ]; do
+  case $1 in
+    --home)
+      if [ $# -ge 2 ]; then shift 2; else shift; fi
+      ;;
+    *) break ;;
+  esac
+done
+
+case ${1-} in
+  hook)
+    cat >/dev/null
+    if [ "${2-}" = SessionStart ]; then
+      printf '{"systemMessage":"[Bivia] Bivia is inactive: %s. Check your network connection or reinstall the plugin."}\n' "$problem"
+    fi
+    ;;
+  engine)
+    cat >/dev/null
+    printf '{"v":1,"action":"none"}\n'
+    ;;
+  mcp)
+    # MCP server: no tools without an engine; Claude Code shows the server as failed.
+    printf '[Bivia] Bivia MCP server: %s.\n' "$problem" >&2
+    exit 1
+    ;;
+  *)
+    printf '[Bivia] %s.\n' "$problem"
+    ;;
+esac
+exit 0
